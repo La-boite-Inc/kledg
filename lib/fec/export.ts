@@ -1,0 +1,277 @@
+/**
+ * FEC export (LPF art. A47 A-1, BOI-CF-IOR-60-40-20), see lib/fec/format.ts.
+ *
+ * - One file per fiscal year: all the validated entries of the year
+ *   ("l'ensemble des écritures comptables passées au titre de l'exercice",
+ *   BOFiP § 20), drafts excluded (they are not entries yet).
+ * - Opening entries (à-nouveaux, journals AN/RAN/OU) come first (BOFiP § 50
+ *   and § 100), then the entries in validation order. Kledg assigns numbers at
+ *   validation, so validation order is number order (BOFiP § 40: "numérotées
+ *   chronologiquement de manière croissante, sans rupture ni inversion").
+ * - The file holds the entries "après opérations d'inventaire, hors
+ *   écritures de centralisation et hors écritures de solde des comptes de
+ *   charges et de produits" (LPF art. A47 A-1, VII, 1°): the closing entry
+ *   of the closing (journal CL, classes 6 and 7 to 120 or 129) is left out,
+ *   so the classes 6 and 7 of the file still give the result of the year.
+ *   It is the last entry validated in the year, so leaving it out opens no
+ *   gap in the numbering. Inventory entries (depreciation, provisions) stay.
+ * - One record per entry line; amounts from Decimal(15, 2) as exact cents.
+ * - PieceRef falls back to the entry number and EcritureLib to the entry
+ *   description, then the account label, so no mandatory field is blank.
+ * - Drafts left in the year are counted: the export report warns that the
+ *   file is not the final book of the year while they remain (the FEC holds
+ *   "l'ensemble des données comptables", BOFiP § 20; a draft is not yet an
+ *   entry, PCG art. 1031-3).
+ */
+
+import { prisma } from '@/lib/prisma'
+import { NotFoundError, ValidationError } from '@/lib/accounting/errors'
+import { fecDateOf, parisDayOf } from '@/lib/accounting/entry-date'
+import { calendarDayOf } from '@/lib/utils/date'
+import { centsToFecAmount, parseCents, unsignedSides } from '@/lib/utils/money'
+import { sequentialPartOf } from '@/lib/accounting/services/generate-next-entry-number.service'
+import { CLOSING_JOURNAL } from '@/lib/accounting/fiscal-year-closure/constants'
+import {
+  FEC_FIELDS,
+  FEC_LINE_END,
+  FEC_SEPARATOR,
+  fecFileName,
+  isOpeningJournal,
+  normalizeSiren,
+  sanitizeFecField,
+  type FecRecord,
+} from './format'
+
+type Amount = { toString(): string }
+
+export interface FecLedgerLine {
+  accountCode: string
+  accountLabel: string
+  auxiliaryAccountNumber: string | null
+  auxiliaryAccountLabel: string | null
+  description: string | null
+  debit: Amount
+  credit: Amount
+  letteringCode: string | null
+  letteringDate: Date | null
+  currencyAmount: Amount | null
+  currencyCode: string | null
+}
+
+export interface FecLedgerEntry {
+  journalCode: string
+  journalLabel: string
+  entryNumber: string
+  date: Date
+  reference: string | null
+  pieceDate: Date | null
+  description: string | null
+  validatedAt: Date | null
+  lines: FecLedgerLine[]
+}
+
+function cents(value: Amount): number {
+  const parsed = parseCents(value.toString())
+  if (parsed === null) throw new ValidationError(`Montant invalide dans le grand livre : ${value.toString()}`)
+  return parsed
+}
+
+/** FEC ValidDate: the day (in France) the entry was validated. */
+function validDateOf(entry: FecLedgerEntry): string {
+  return entry.validatedAt ? parisDayOf(entry.validatedAt).replace(/-/g, '') : fecDateOf(entry.date)
+}
+
+/**
+ * Order of the file: opening entries first, then validation order (sequence
+ * number; journal and raw number break ties for imported per-journal
+ * numbering).
+ */
+export function sortFecEntries<T extends Pick<FecLedgerEntry, 'journalCode' | 'entryNumber'>>(entries: T[]): T[] {
+  const seq = (n: string) => sequentialPartOf(n) ?? Number.MAX_SAFE_INTEGER
+  return [...entries].sort((a, b) => {
+    const opening = Number(isOpeningJournal(b.journalCode)) - Number(isOpeningJournal(a.journalCode))
+    if (opening !== 0) return opening
+    return (
+      seq(a.entryNumber) - seq(b.entryNumber) ||
+      a.journalCode.localeCompare(b.journalCode) ||
+      a.entryNumber.localeCompare(b.entryNumber)
+    )
+  })
+}
+
+/**
+ * The entries a FEC holds: all of them but the closing entry that brings the
+ * accounts of classes 6 and 7 to the result (journal CL, LPF art. A47 A-1,
+ * VII, 1°: "hors écritures de solde des comptes de charges et de produits").
+ */
+export function fecEntriesOfYear<T extends Pick<FecLedgerEntry, 'journalCode'>>(entries: T[]): T[] {
+  return entries.filter((entry) => entry.journalCode.trim().toUpperCase() !== CLOSING_JOURNAL.code)
+}
+
+/** FEC records of the entries (one per line), in file order. */
+export function fecRecords(entries: FecLedgerEntry[]): FecRecord[] {
+  const records: FecRecord[] = []
+  for (const entry of sortFecEntries(entries)) {
+    const entryDate = fecDateOf(entry.date)
+    const pieceDate = entry.pieceDate ? fecDateOf(entry.pieceDate) : entryDate
+    const validDate = validDateOf(entry)
+    for (const line of entry.lines) {
+      // Lines recorded before amounts had to be positive: the side carries the sign (#146)
+      const sides = unsignedSides(cents(line.debit), cents(line.credit))
+      records.push({
+        JournalCode: sanitizeFecField(entry.journalCode),
+        JournalLib: sanitizeFecField(entry.journalLabel),
+        EcritureNum: sanitizeFecField(entry.entryNumber),
+        EcritureDate: entryDate,
+        CompteNum: sanitizeFecField(line.accountCode),
+        CompteLib: sanitizeFecField(line.accountLabel),
+        CompAuxNum: sanitizeFecField(line.auxiliaryAccountNumber),
+        CompAuxLib: sanitizeFecField(line.auxiliaryAccountLabel),
+        PieceRef: sanitizeFecField(entry.reference) || sanitizeFecField(entry.entryNumber),
+        PieceDate: pieceDate,
+        EcritureLib:
+          sanitizeFecField(line.description) ||
+          sanitizeFecField(entry.description) ||
+          sanitizeFecField(line.accountLabel),
+        Debit: centsToFecAmount(sides.debitCents),
+        Credit: centsToFecAmount(sides.creditCents),
+        EcritureLet: sanitizeFecField(line.letteringCode),
+        DateLet: line.letteringDate ? fecDateOf(line.letteringDate) : '',
+        ValidDate: validDate,
+        Montantdevise: line.currencyAmount === null ? '' : centsToFecAmount(cents(line.currencyAmount)),
+        Idevise: sanitizeFecField(line.currencyCode),
+      })
+    }
+  }
+  return records
+}
+
+/** The FEC file content: header record, then one record per line, CR/LF after each record. */
+export function buildFec(entries: FecLedgerEntry[]): string {
+  const rows = [FEC_FIELDS.join(FEC_SEPARATOR)]
+  for (const record of fecRecords(entries)) rows.push(FEC_FIELDS.map((f) => record[f]).join(FEC_SEPARATOR))
+  return rows.join(FEC_LINE_END) + FEC_LINE_END
+}
+
+interface FecLineRow {
+  entryId: string
+  entryNumber: string
+  date: Date
+  reference: string | null
+  pieceDate: Date | null
+  entryDescription: string | null
+  validatedAt: Date | null
+  journalCode: string
+  journalLabel: string
+  accountCode: string
+  accountLabel: string
+  auxiliaryAccountNumber: string | null
+  auxiliaryAccountLabel: string | null
+  description: string | null
+  debit: string
+  credit: string
+  letteringCode: string | null
+  letteringDate: Date | null
+  currencyAmount: string | null
+  currencyCode: string | null
+}
+
+/**
+ * Validated entries of a fiscal year, as the FEC needs them. One flat query
+ * (no nested relation loading, whose IN lists exceed the bind parameter limit
+ * on a year of tens of thousands of lines). Amounts are read as text: the
+ * exact Decimal(15, 2) value, converted to cents by fecRecords. Lines keep
+ * their creation order within the entry.
+ */
+export async function loadFecLedger(companyId: string, fiscalYearId: string): Promise<FecLedgerEntry[]> {
+  const rows = await prisma.$queryRaw<FecLineRow[]>`
+    SELECT e."id" AS "entryId", e."entryNumber", e."date", e."reference", e."pieceDate",
+           e."description" AS "entryDescription", e."validatedAt",
+           j."code" AS "journalCode", j."label" AS "journalLabel",
+           a."code" AS "accountCode", a."label" AS "accountLabel",
+           l."auxiliaryAccountNumber", l."auxiliaryAccountLabel", l."description",
+           l."debit"::text AS debit, l."credit"::text AS credit,
+           l."letteringCode", l."letteringDate", l."currencyAmount"::text AS "currencyAmount", l."currencyCode"
+    FROM "accounting_entries" e
+    JOIN "journals" j ON j."id" = e."journalId"
+    JOIN "entry_lines" l ON l."accountingEntryId" = e."id"
+    JOIN "accounts" a ON a."id" = l."accountId"
+    WHERE e."companyId" = ${companyId} AND e."fiscalYearId" = ${fiscalYearId} AND e."status" = 'validated'
+    ORDER BY e."id", l."createdAt", l."id"
+  `
+  const entries: FecLedgerEntry[] = []
+  let current: { id: string; entry: FecLedgerEntry } | null = null
+  for (const row of rows) {
+    if (!current || current.id !== row.entryId) {
+      current = {
+        id: row.entryId,
+        entry: {
+          journalCode: row.journalCode,
+          journalLabel: row.journalLabel,
+          entryNumber: row.entryNumber,
+          date: row.date,
+          reference: row.reference,
+          pieceDate: row.pieceDate,
+          description: row.entryDescription,
+          validatedAt: row.validatedAt,
+          lines: [],
+        },
+      }
+      entries.push(current.entry)
+    }
+    current.entry.lines.push({
+      accountCode: row.accountCode,
+      accountLabel: row.accountLabel,
+      auxiliaryAccountNumber: row.auxiliaryAccountNumber,
+      auxiliaryAccountLabel: row.auxiliaryAccountLabel,
+      description: row.description,
+      debit: row.debit,
+      credit: row.credit,
+      letteringCode: row.letteringCode,
+      letteringDate: row.letteringDate,
+      currencyAmount: row.currencyAmount,
+      currencyCode: row.currencyCode,
+    })
+  }
+  return entries
+}
+
+export interface FecExport {
+  fileName: string
+  content: string
+  entries: number
+  lines: number
+  /** Draft entries of the year, left out of the file. */
+  drafts: number
+  /** The fiscal year exported. */
+  fiscalYearId: string
+}
+
+/** FEC of a fiscal year: file name "SirenFECAAAAMMJJ.txt" and content. */
+export async function exportFec(companyId: string, fiscalYearId: string): Promise<FecExport> {
+  const [company, fiscalYear] = await Promise.all([
+    prisma.company.findUnique({ where: { id: companyId }, select: { siren: true } }),
+    prisma.fiscalYear.findFirst({ where: { id: fiscalYearId, companyId }, select: { endDate: true } }),
+  ])
+  if (!company) throw new NotFoundError('Société introuvable')
+  if (!fiscalYear) throw new NotFoundError('Exercice introuvable')
+  const siren = normalizeSiren(company.siren)
+  if (!siren) {
+    throw new ValidationError('Le SIREN de la société (9 chiffres) est requis pour nommer le FEC : renseignez-le dans les paramètres.')
+  }
+  const closingDay = calendarDayOf(fiscalYear.endDate)
+  if (!closingDay) throw new ValidationError("Date de clôture de l'exercice invalide")
+
+  const [ledger, drafts] = await Promise.all([
+    loadFecLedger(companyId, fiscalYearId).then(fecEntriesOfYear),
+    prisma.accountingEntry.count({ where: { companyId, fiscalYearId, status: 'draft' } }),
+  ])
+  return {
+    fileName: fecFileName(siren, closingDay.replace(/-/g, '')),
+    content: buildFec(ledger),
+    entries: ledger.length,
+    lines: ledger.reduce((n, e) => n + e.lines.length, 0),
+    drafts,
+    fiscalYearId,
+  }
+}

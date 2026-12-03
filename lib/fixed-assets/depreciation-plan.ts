@@ -1,0 +1,433 @@
+/**
+ * Theoretical depreciation plan of a fixed asset: the monthly breakdown from
+ * the depreciation start date until the base is fully depreciated. Two
+ * methods: linear (prorata temporis in days) and declining (French tax rule).
+ *
+ * Sources:
+ * - PCG art. 214-13 (ANC 2014-03): depreciation starts on the date the asset
+ *   starts being used (start of consumption of its economic benefits), so the
+ *   first year carries a prorata of the annual allowance.
+ * - CGI art. 39, 1-2° and BOFiP BOI-BIC-AMT-20-20-20-10: linear depreciation
+ *   runs from the in-service date, prorata temporis; the annual allowance
+ *   (base x rate) is reduced in proportion to the time of use in the year.
+ *
+ * Opening accumulated depreciation: an asset acquired before the first fiscal
+ * year Kledg follows may carry the depreciation booked before it
+ * (openingDepreciation, as of openingDepreciationDate). The months before
+ * that day then add up to it, and the months after it are rescaled so the
+ * plan still ends on the base at its original end: the remaining depreciable
+ * amount is spread over the remaining useful life (PCG art. 214-14, a change
+ * of estimate applied prospectively). Fully depreciated already: nothing
+ * after. Past the plan's end with something left: the rest in the month of
+ * the opening day. An opening day inside a month splits that month at the
+ * day: its days before carry their share of the opening amount, its days
+ * from the opening day their share of the rest (`opening` of the plan).
+ *
+ * Dates are calendar days stored at midnight UTC: every computation uses UTC
+ * components, so the plan does not depend on the server timezone.
+ */
+
+import { toUtcDateOnly, utcDaysInclusive } from '@/lib/utils/date'
+import { fromCents, toCents } from '@/lib/utils/money'
+
+type Num = number | string | { toString(): string } | null | undefined
+
+/** A rate, duration or coefficient (Prisma Decimal, string or number); `fallback` when absent or not a number. */
+function toNumber(v: Num, fallback = 0): number {
+  if (v === null || v === undefined) return fallback
+  const text = typeof v === 'number' ? '' : String(v).trim()
+  const n = typeof v === 'number' ? v : text === '' ? Number.NaN : Number(text)
+  return Number.isFinite(n) ? n : fallback
+}
+
+/** Cents of an amount, 0 when absent or not a decimal. */
+function amountCents(v: Num): number {
+  return v === null || v === undefined ? 0 : (toCents(v) ?? 0)
+}
+
+export interface FixedAssetPlanInput {
+  acquisitionValue: Num
+  amortizableAmount: Num
+  depreciationMethod: string
+  depreciationRate: Num
+  depreciationDuration: Num
+  decliningCoefficient: Num
+  depreciationStartDate: Date
+  /** Month (1 to 12) the company's fiscal years close: the years of the declining method; December when absent. */
+  fiscalYearClosingMonth?: number | null
+  /**
+   * The company's fiscal years: a declining allowance is computed per real
+   * exercice, an 18-month first year carrying 18/12 of the annual
+   * allowance (#128). Months past the last one follow fiscalYearClosingMonth.
+   */
+  fiscalYears?: ReadonlyArray<{ startDate: Date; endDate: Date }>
+  /** Depreciation booked before openingDepreciationDate, outside Kledg; both set or both absent. */
+  openingDepreciation?: Num
+  openingDepreciationDate?: Date | null
+}
+
+function monthKey(year: number, monthIndex: number): string {
+  return `${year}-${String(monthIndex + 1).padStart(2, '0')}`
+}
+
+function daysInYear(year: number): number {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 366 : 365
+}
+
+/** Days of depreciation in the window [windowStart, windowEnd], both included. */
+function daysInWindow(
+  windowStart: Date,
+  windowEnd: Date,
+  depreciationStart: Date
+): number {
+  if (windowEnd < depreciationStart) return 0
+  const effectiveStart =
+    depreciationStart > windowStart ? depreciationStart : windowStart
+  return utcDaysInclusive(effectiveStart, windowEnd)
+}
+
+/**
+ * Coefficient of the declining method by normal duration of use, when the
+ * asset does not give one (CGI art. 39 A, 1): 1,25 for 3 or 4 years, 1,75
+ * for 5 or 6 years, 2,25 beyond 6 years.
+ */
+export function legalDecliningCoefficient(duration: number): number {
+  if (duration > 6) return 2.25
+  if (duration >= 5) return 1.75
+  return 1.25
+}
+
+export interface DepreciationPlan {
+  /** Depreciation of each month, keyed "YYYY-MM". */
+  byMonth: Map<string, number>
+  /** Depreciable base. */
+  baseAmount: number
+  /** Depreciation start date (midnight UTC). */
+  start: Date
+  /** Method. */
+  method: 'linear' | 'declining' | 'none'
+  /** Effective duration (years). */
+  duration: number
+  /** Last day in service of a linear plan that ends mid-month (its last month's amount covers the days up to it); absent otherwise. */
+  end?: Date
+  /**
+   * Opening day inside a month: the part of that month's amount that belongs
+   * to its days before `asOf` (cents); the days from `asOf` carry the rest.
+   * Absent without opening depreciation or when it falls on its month's first day in service.
+   */
+  opening?: { asOf: Date; beforeCents: number }
+}
+
+/**
+ * Builds the full theoretical monthly plan. Returns an empty plan when the
+ * asset is not depreciable or misconfigured.
+ */
+export function buildDepreciationPlan(
+  asset: FixedAssetPlanInput
+): DepreciationPlan {
+  const plan = buildTheoreticalPlan(asset)
+  if (asset.openingDepreciation === null || asset.openingDepreciation === undefined || !asset.openingDepreciationDate) return plan
+  return withOpeningDepreciation(plan, amountCents(asset.openingDepreciation), toUtcDateOnly(new Date(asset.openingDepreciationDate)))
+}
+
+/** Spreads `totalCents` over `weights` in proportion, rounded on the cumulative amount (the parts add up exactly). */
+function spread(weights: number[], totalCents: number): number[] {
+  const sum = weights.reduce((a, b) => a + b, 0)
+  let done = 0
+  let cumulativeWeight = 0
+  return weights.map((w) => {
+    cumulativeWeight += w
+    const cumulative = sum > 0 ? Math.round((totalCents * cumulativeWeight) / sum) : 0
+    const part = cumulative - done
+    done = cumulative
+    return part
+  })
+}
+
+/** First day in service, last day and day count of the month `y`-`m` in the plan. */
+function serviceDaysOfMonth(plan: DepreciationPlan, y: number, m: number): { firstDay: number; length: number } {
+  const daysInMonth = new Date(Date.UTC(y, m + 1, 0)).getUTCDate()
+  const firstDay = plan.start.getUTCFullYear() === y && plan.start.getUTCMonth() === m ? plan.start.getUTCDate() : 1
+  const lastDay = plan.end && plan.end.getUTCFullYear() === y && plan.end.getUTCMonth() === m ? plan.end.getUTCDate() : daysInMonth
+  return { firstDay, length: lastDay - firstDay + 1 }
+}
+
+/** Days in service of the month of `day` before `day`, between 0 and the month's days in service. */
+function serviceDaysBefore(plan: DepreciationPlan, day: Date): { elapsed: number; length: number } {
+  const { firstDay, length } = serviceDaysOfMonth(plan, day.getUTCFullYear(), day.getUTCMonth())
+  return { elapsed: Math.min(Math.max(day.getUTCDate() - firstDay, 0), Math.max(length, 0)), length }
+}
+
+/**
+ * The plan with the depreciation booked before `asOf` set to `openingCents`
+ * (at most the base) and the months from `asOf` on rescaled to the rest.
+ * Pure; see the module comment.
+ */
+export function withOpeningDepreciation(plan: DepreciationPlan, openingCents: number, asOf: Date): DepreciationPlan {
+  const baseCents = toCents(plan.baseAmount) ?? 0
+  if (plan.method === 'none' || baseCents <= 0) return plan
+  const opening = Math.min(Math.max(0, openingCents), baseCents)
+  const pivot = monthKey(asOf.getUTCFullYear(), asOf.getUTCMonth())
+  const keys = [...plan.byMonth.keys()].sort()
+  const before = keys.filter((k) => k < pivot)
+  const after = keys.filter((k) => k >= pivot)
+  const centsOf = (k: string) => toCents(plan.byMonth.get(k) ?? 0) ?? 0
+  const amounts = new Map<string, number>()
+  const add = (k: string, cents: number) => cents && amounts.set(k, (amounts.get(k) ?? 0) + cents)
+
+  // The opening month is split at the opening day: its days before go with the months before
+  const pivotCents = centsOf(pivot)
+  const { elapsed, length } = serviceDaysBefore(plan, asOf)
+  const pivotBefore = pivotCents && length > 0 ? Math.round((pivotCents * elapsed) / length) : 0
+  const beforeWeights = [...before.map(centsOf), pivotBefore]
+  const afterWeights = [pivotCents - pivotBefore, ...after.filter((k) => k !== pivot).map(centsOf)]
+  const beforeKeys = [...before, pivot]
+  const afterKeys = [pivot, ...after.filter((k) => k !== pivot)]
+
+  // Before: the months of the plan carry the opening amount; none, the month before the opening day
+  let openingInPivot = 0
+  if (opening > 0) {
+    if (beforeWeights.some((w) => w > 0)) {
+      spread(beforeWeights, opening).forEach((c, i) => {
+        add(beforeKeys[i], c)
+        if (i === beforeKeys.length - 1) openingInPivot = c
+      })
+    } else {
+      const previous = new Date(Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth() - 1, 1))
+      add(monthKey(previous.getUTCFullYear(), previous.getUTCMonth()), opening)
+    }
+  }
+  // After: the rest over the remaining days, in their proportions; past the plan's end, in the opening month
+  const rest = baseCents - opening
+  if (rest > 0) {
+    if (afterWeights.some((w) => w > 0)) spread(afterWeights, rest).forEach((c, i) => add(afterKeys[i], c))
+    else add(pivot, rest)
+  }
+  const byMonth = new Map<string, number>()
+  for (const [k, cents] of amounts) byMonth.set(k, fromCents(cents))
+  const result: DepreciationPlan = { ...plan, byMonth }
+  delete result.opening
+  // The opening day cuts its month: the days before it carry only their share of the opening amount
+  if (pivotBefore > 0) result.opening = { asOf, beforeCents: openingInPivot }
+  return result
+}
+
+/** The plan from the asset's own terms, without opening depreciation. */
+function buildTheoreticalPlan(asset: FixedAssetPlanInput): DepreciationPlan {
+  const method = (asset.depreciationMethod || 'linear') as
+    | 'linear'
+    | 'declining'
+    | 'none'
+  const baseCents = amountCents(asset.amortizableAmount) || amountCents(asset.acquisitionValue)
+  const baseAmount = fromCents(baseCents)
+  const start = toUtcDateOnly(new Date(asset.depreciationStartDate))
+
+  const empty: DepreciationPlan = {
+    byMonth: new Map(),
+    baseAmount,
+    start,
+    method,
+    duration: 0,
+  }
+
+  if (method === 'none' || baseAmount <= 0) return empty
+
+  let annualRate = 0
+  const durationInput = toNumber(asset.depreciationDuration)
+  const rateInput = toNumber(asset.depreciationRate)
+  if (durationInput > 0) annualRate = 1 / durationInput
+  else if (rateInput > 0) annualRate = rateInput / 100
+  if (annualRate <= 0) return empty
+
+  const duration = durationInput > 0 ? durationInput : Math.round(1 / annualRate)
+
+  if (method === 'declining') {
+    const given = toNumber(asset.decliningCoefficient)
+    const coef = given > 0 ? given : legalDecliningCoefficient(duration)
+    return {
+      ...empty,
+      byMonth: buildDecliningMonthlyMap(baseCents, duration, coef, start, (asset.fiscalYearClosingMonth ?? 12) - 1, asset.fiscalYears ?? []),
+      duration,
+    }
+  }
+
+  // Linear, prorata temporis in days: each day in service earns
+  // base x rate / (days of its calendar year), so a full year earns exactly
+  // base x rate, leap years included. Amounts are rounded on the cumulative
+  // total: the months of a year add up to the rounded annual allowance and
+  // the plan ends exactly on the base.
+  const byMonth = new Map<string, number>()
+  let yearsElapsed = 0
+  let postedCents = 0
+  let year = start.getUTCFullYear()
+  let month = start.getUTCMonth()
+  // Safety cap: duration + 2 years at most.
+  const hardStopYear = start.getUTCFullYear() + duration + 2
+
+  while (postedCents < baseCents && year <= hardStopYear) {
+    const monthStart = new Date(Date.UTC(year, month, 1))
+    const monthEnd = new Date(Date.UTC(year, month + 1, 0))
+    const days = daysInWindow(monthStart, monthEnd, start)
+    if (days > 0) {
+      yearsElapsed += days / daysInYear(year)
+      const cumulative = Math.min(baseCents, Math.round(baseCents * annualRate * yearsElapsed))
+      if (cumulative > postedCents) {
+        byMonth.set(monthKey(year, month), fromCents(cumulative - postedCents))
+        postedCents = cumulative
+      }
+    }
+    month += 1
+    if (month > 11) {
+      month = 0
+      year += 1
+    }
+  }
+
+  // Linear prorata temporis ends the day before the anniversary of the start: its last month is cut there
+  const end = new Date(Date.UTC(start.getUTCFullYear() + Math.round(1 / annualRate), start.getUTCMonth(), start.getUTCDate() - 1))
+  return { byMonth, baseAmount, start, method, duration, ...(start.getUTCDate() > 1 && { end }) }
+}
+
+/**
+ * Declining-balance plan (French tax rule), prorata in whole months for the
+ * first exercice, switching to linear once the linear allowance on the
+ * remaining net book value exceeds the declining one. Works in cents: each
+ * allowance is rounded to the cent, spread over its months with the
+ * remainder on the last one, and the last period takes what is left, so the
+ * months of a period add up to its allowance and the plan ends exactly on
+ * the base.
+ *
+ * The periods are the company's real fiscal years (BOI-BIC-AMT-20-20-30-20:
+ * the allowance applies per exercice, in proportion to its length when it
+ * is not twelve months; CGI art. 39 A): an 18-month exercice carries 18/12
+ * of the annual allowance, a 6-month one 6/12 (#128). The first period
+ * runs from the month of the start to the end of its exercice; past the
+ * known exercices, twelve months at a time to the closing month (December
+ * by default). The plan covers `duration` years of months from the start,
+ * the last period cut where they end.
+ */
+function buildDecliningMonthlyMap(
+  baseCents: number,
+  duration: number,
+  coefficient: number,
+  depreciationStart: Date,
+  closingMonth = 11,
+  fiscalYears: ReadonlyArray<{ startDate: Date; endDate: Date }> = [],
+): Map<string, number> {
+  const decliningRate = (1 / duration) * coefficient
+  const monthIndex = (d: Date) => d.getUTCFullYear() * 12 + d.getUTCMonth()
+  const startIndex = monthIndex(depreciationStart)
+  const endIndex = startIndex + Math.round(duration * 12) // exclusive
+  const years = fiscalYears
+    .map((fy) => ({ first: monthIndex(new Date(fy.startDate)), last: monthIndex(new Date(fy.endDate)) }))
+    .sort((a, b) => a.first - b.first)
+
+  // The periods of the plan: [first month, number of months]
+  const periods: Array<{ first: number; months: number }> = []
+  for (let cursor = startIndex; cursor < endIndex; ) {
+    const known = years.find((fy) => fy.first <= cursor && cursor <= fy.last)
+    const lastOfYear = known ? known.last : cursor + ((closingMonth - (cursor % 12) + 12) % 12)
+    const last = Math.min(lastOfYear, endIndex - 1)
+    periods.push({ first: cursor, months: last - cursor + 1 })
+    cursor = last + 1
+  }
+
+  const result = new Map<string, number>()
+  let bookCents = baseCents
+  let switched = false
+  let switchLinearFullCents = 0
+
+  for (let y = 0; y < periods.length; y++) {
+    if (bookCents <= 0) break
+    const { first, months } = periods[y]
+    const yearsLeft = Math.max(duration - y, 1)
+    const fraction = months / 12
+
+    let yearCents: number
+    if (switched) {
+      yearCents = Math.round(switchLinearFullCents * fraction)
+    } else {
+      const declineFull = bookCents * decliningRate
+      const linearFull = bookCents / yearsLeft
+      if (linearFull > declineFull) {
+        switched = true
+        switchLinearFullCents = linearFull
+        yearCents = Math.round(linearFull * fraction)
+      } else {
+        yearCents = Math.round(declineFull * fraction)
+      }
+    }
+    if (yearCents > bookCents || y === periods.length - 1) yearCents = bookCents // ends exactly on the base
+
+    // Rounded on the cumulative amount: the months add up to the allowance
+    let spreadCents = 0
+    for (let i = 0; i < months; i++) {
+      const cumulative = Math.round((yearCents * (i + 1)) / months)
+      const g = first + i
+      result.set(monthKey(Math.floor(g / 12), g % 12), fromCents(cumulative - spreadCents))
+      spreadCents = cumulative
+    }
+    bookCents -= yearCents
+  }
+  return result
+}
+
+/** Sum of the plan's monthly amounts for the months of [from, to] (UTC calendar months), in euros. */
+export function sumPlanForPeriod(
+  plan: DepreciationPlan,
+  from: Date,
+  to: Date
+): number {
+  return fromCents(sumPlanCentsForPeriod(plan, from, to))
+}
+
+/**
+ * Depreciation of the plan before `day` (midnight UTC), in cents: the whole
+ * months before its month, plus the share of its month already elapsed, by
+ * day. Rounded once, so periods computed as differences add up exactly.
+ */
+function cumulativeCentsBefore(plan: DepreciationPlan, day: Date): number {
+  const y = day.getUTCFullYear()
+  const m = day.getUTCMonth()
+  const pivot = monthKey(y, m)
+  let total = 0
+  for (const [key, euros] of plan.byMonth) if (key < pivot) total += toCents(euros) ?? 0
+  const monthCents = toCents(plan.byMonth.get(pivot) ?? 0) ?? 0
+  if (!monthCents) return total
+  // The month's amount runs over its days in service: from the in-service day in the first month
+  const { elapsed, length } = serviceDaysBefore(plan, day)
+  if (length <= 0 || elapsed <= 0) return total
+  const opening = plan.opening
+  if (opening && monthKey(opening.asOf.getUTCFullYear(), opening.asOf.getUTCMonth()) === pivot) {
+    // The opening month: its days before the opening day carry `beforeCents`, the others the rest
+    const cut = serviceDaysBefore(plan, opening.asOf).elapsed
+    if (elapsed <= cut) return total + (cut > 0 ? Math.round((opening.beforeCents * elapsed) / cut) : 0)
+    const afterCents = monthCents - opening.beforeCents
+    return total + opening.beforeCents + Math.round((afterCents * (elapsed - cut)) / (length - cut))
+  }
+  total += Math.round((monthCents * elapsed) / length)
+  return total
+}
+
+/**
+ * Depreciation of the plan for the days of [from, to] (calendar days, UTC),
+ * in cents. A month cut by the period counts for its days only: with a
+ * fiscal year closing mid-month (14 March), the month shared by two years is
+ * split between them instead of counted in both. Periods made of whole
+ * months give the sum of those months, as before.
+ */
+export function sumPlanCentsForPeriod(
+  plan: DepreciationPlan,
+  from: Date,
+  to: Date
+): number {
+  const after = new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate() + 1))
+  return Math.max(0, cumulativeCentsBefore(plan, after) - cumulativeCentsBefore(plan, from))
+}
+
+/** The closing month (1 to 12) of fiscal years ending on `endDate`: the years of the declining method. */
+export function closingMonthOf(endDate: Date | null | undefined): number | undefined {
+  return endDate ? new Date(endDate).getUTCMonth() + 1 : undefined
+}
+
+export { monthKey }
